@@ -1,7 +1,7 @@
 // shamir17-loading-parking Cloudflare Worker: timers for the loading/unloading parking spots (camera D6)
 //
 // A Cron Trigger runs a check every 2 minutes: one snapshot from the NVR, vehicle detection,
-// and for each spot "is a car parked here, and since when". Only that state is stored (in KV).
+// and for each spot "is a car parked here, and since when". Only that state is stored (in D1).
 // No image and no licence plate is ever stored or logged.
 //
 // Passing traffic: a spot only becomes "occupied" after the same car stays in the same place
@@ -24,9 +24,9 @@
 //   CONFIRM      default 3 (checks in a row to call a spot occupied)
 //   RELEASE      default 3 (checks in a row to call it free again)
 //   ADMIN_ORIGIN default https://avihai88.github.io
-// Bindings: Workers AI as AI, KV namespace as STATE.
-// Trigger:  cron "*/2 * * * *". KV free plan allows 1000 writes/day; the Worker writes only when
-//           something changes (plus a heartbeat every 10 min), so every 2 min stays well inside it.
+// Bindings: Workers AI as AI, D1 database as DB (the Worker creates its one table itself).
+// Trigger:  cron "*/2 * * * *". It writes only when something changes, plus a heartbeat every 10 min.
+//           (D1 rather than KV: KV's free 1000 writes/day are shared by the whole account.)
 
 import { connect } from "cloudflare:sockets";
 
@@ -92,9 +92,22 @@ function cfg(env) {
   };
 }
 
+let tableReady = false;
+async function db(env) {
+  if (!tableReady) {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)").run();
+    tableReady = true;
+  }
+  return env.DB;
+}
+
 async function load(env) {
-  const s = await env.STATE.get(KEY, { type: "json" });
-  return s || { spots: {}, history: [], aliveAt: null, lastOk: null, lastError: null };
+  const row = await (await db(env)).prepare("SELECT v FROM kv WHERE k = ?").bind(KEY).first();
+  return row ? JSON.parse(row.v) : { spots: {}, history: [], aliveAt: null, lastOk: null, lastError: null };
+}
+
+async function save(env, state) {
+  await (await db(env)).prepare("INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2").bind(KEY, JSON.stringify(state)).run();
 }
 
 export async function runCheck(env, force) {
@@ -127,7 +140,7 @@ export async function runCheck(env, force) {
   const changed = JSON.stringify([state.spots, state.lastOk]) !== before;
   if (force || changed || !state.aliveAt || Date.now() - Date.parse(state.aliveAt) > HEARTBEAT_MS) {
     state.aliveAt = now;
-    await env.STATE.put(KEY, JSON.stringify(state));
+    await save(env, state);
     readCache = null;
   }
   return state;

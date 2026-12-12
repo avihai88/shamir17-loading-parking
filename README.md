@@ -19,12 +19,12 @@ Because people and cars often pass through the view:
 - it becomes **free** only after that car is missing for 3 checks in a row;
 - the parking time shown is when the car was **first** seen, so it is accurate to about 2 minutes.
 
-Only the per-spot state (occupied, since when) and a history of times are kept, in a KV namespace.
+Only the per-spot state (occupied, since when) and a history of times are kept, in a D1 database.
 
 ## Cloudflare setup
 
-- Bindings: Workers AI as `AI`, KV namespace as `STATE`
-- Trigger: cron `*/2 * * * *` (keep it at 2 minutes or slower: KV free plan = 1000 writes/day)
+- Bindings: Workers AI as `AI`, D1 database as `DB` (the Worker creates its table itself)
+- Trigger: cron `*/2 * * * *`
 - Secrets: `NVR_HOST`, `NVR_PORT`, `NVR_USER`, `NVR_PASS`, `ADMIN_KEY`
 - Plain variables: `NVR_CHANNEL` (601), `SPOTS` (drawn on the admin page), optional `LIMIT_MIN` (60),
   `MIN_SCORE` (0.6), `CONFIRM` (3), `RELEASE` (3)
