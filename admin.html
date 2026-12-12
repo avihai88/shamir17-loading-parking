@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>חניות פריקה וטעינה – בדיקה (מנהל)</title>
+<style>
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif; background:#111827; color:#e5e7eb; padding:16px; }
+  .wrap { max-width:1100px; margin:0 auto; }
+  h1 { font-size:1.2rem; margin:0 0 12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+  input { background:#1f2937; color:#e5e7eb; border:1px solid #374151; border-radius:8px; padding:8px 10px; min-width:200px; }
+  #key { direction:ltr; min-width:240px; }
+  button { background:#2563eb; color:#fff; border:0; border-radius:8px; padding:8px 14px; font-weight:600; cursor:pointer; }
+  button.ghost { background:#374151; }
+  #canvas { width:100%; height:auto; border-radius:10px; background:#000; display:block; cursor:crosshair; }
+  .legend span { display:inline-block; margin-left:14px; font-size:.85rem; }
+  .sw { display:inline-block; width:12px; height:12px; border-radius:3px; vertical-align:middle; margin-left:4px; }
+  table { border-collapse:collapse; width:100%; font-size:.85rem; margin-top:10px; }
+  td, th { border-bottom:1px solid #374151; padding:4px 6px; text-align:right; }
+  pre { background:#1f2937; padding:8px; border-radius:8px; direction:ltr; white-space:pre-wrap; word-break:break-all; }
+  .muted { color:#9ca3af; font-size:.85rem; }
+  .err { color:#f87171; }
+  .spots { display:flex; gap:10px; flex-wrap:wrap; margin:8px 0; }
+  .spot { background:#1f2937; border-radius:10px; padding:8px 12px; }
+  .spot b { display:block; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>חניות פריקה וטעינה (D6) – למנהל בלבד</h1>
+  <div class="row">
+    <input id="key" type="password" placeholder="ADMIN_KEY" autocomplete="off">
+    <label class="muted"><input id="remember" type="checkbox" style="min-width:0"> לזכור במכשיר הזה</label>
+    <button id="go">צלם ובדוק עכשיו</button>
+    <button class="ghost" id="run">הרץ בדיקה ושמור מצב</button>
+    <span id="msg" class="muted"></span>
+  </div>
+  <div class="spots" id="spots"></div>
+  <div class="legend muted">
+    <span><i class="sw" style="background:#22c55e"></i>רכב בתוך חניה</span>
+    <span><i class="sw" style="background:#f59e0b"></i>רכב מחוץ לחניות</span>
+    <span><i class="sw" style="background:#9ca3af"></i>ביטחון נמוך – לא נחשב</span>
+    <span><i class="sw" style="background:#a78bfa"></i>כפילות</span>
+    <span><i class="sw" style="background:#38bdf8"></i>אזורי החניות</span>
+    <span>הנקודה על כל רכב היא הנקודה שנבדקת מול אזור החניה</span>
+  </div>
+  <canvas id="canvas" width="16" height="9"></canvas>
+  <table id="tbl"></table>
+
+  <h1 style="margin-top:22px">סימון החניות</h1>
+  <p class="muted">לחץ על התמונה כדי לסמן את פינות החניה על הרצפה (4 נקודות מספיקות), תן לה שם ולחץ "הוסף חניה". חזור על זה לחניה השנייה, ואז העתק את השורה למשתנה <b>SPOTS</b> ב-Worker. כדאי לצייר את האזור קצת יותר צר מהחניה עצמה, כדי שרכב שעובר בנתיב ליד לא ייחשב.</p>
+  <div class="row">
+    <input id="spotName" placeholder="שם החניה, למשל חניה 1">
+    <button id="add">הוסף חניה</button>
+    <button class="ghost" id="undo">בטל נקודה</button>
+    <button class="ghost" id="clear">נקה הכל</button>
+    <button class="ghost" id="copy">העתק</button>
+  </div>
+  <pre id="out">(לא סומן)</pre>
+
+  <h1 style="margin-top:22px">היסטוריה (50 החניות האחרונות)</h1>
+  <table id="hist"></table>
+  <p class="muted">התמונה מוצגת רק בדפדפן שלך ולא נשמרת בשום מקום. ההיסטוריה כוללת רק שעות, בלי תמונות ובלי מספרי רישוי.</p>
+</div>
+
+<script>
+const WORKER = "https://shamir17-loading-parking.avihai88.workers.dev";
+const LS = "parking_d6_admin_key";
+const $ = id => document.getElementById(id);
+const cv = $("canvas"), ctx = cv.getContext("2d");
+const fmt = iso => iso ? new Date(iso).toLocaleString("he-IL", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Jerusalem" }) : "";
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+let last = null, img = null, draft = [], newSpots = [];
+
+try { const k = localStorage.getItem(LS); if (k) { $("key").value = k; $("remember").checked = true; } } catch {}
+
+function key() {
+  const k = $("key").value.trim();
+  if (!k) { $("msg").textContent = "הכנס ADMIN_KEY"; return null; }
+  try { $("remember").checked ? localStorage.setItem(LS, k) : localStorage.removeItem(LS); } catch {}
+  return k;
+}
+
+async function call(path) {
+  const k = key(); if (!k) return null;
+  $("msg").className = "muted"; $("msg").textContent = "רגע…";
+  try {
+    const r = await fetch(WORKER + path, { headers: { "X-Admin-Key": k }, cache: "no-store" });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || ("HTTP " + r.status));
+    $("msg").textContent = "";
+    return d;
+  } catch (e) { $("msg").className = "err"; $("msg").textContent = "שגיאה: " + e.message; return null; }
+}
+
+$("go").onclick = async () => {
+  const d = await call("/debug"); if (!d) return;
+  last = d;
+  img = new Image(); img.onload = draw; img.src = "data:image/jpeg;base64," + d.image;
+  showStatus(d.status, d.lastError);
+  $("tbl").innerHTML = "<tr><th>#</th><th>סוג</th><th>ביטחון</th><th>חניה</th><th>כפילות</th></tr>" +
+    d.vehicles.map((v, i) => `<tr><td>${i + 1}</td><td>${v.label}</td><td>${Math.round(v.score * 100)}%</td><td>${esc(v.spot || "")}</td><td>${v.dup ? "כן" : ""}</td></tr>`).join("");
+  $("hist").innerHTML = "<tr><th>חניה</th><th>הגיע</th><th>יצא</th><th>דקות</th><th></th></tr>" +
+    (d.history || []).map(h => `<tr><td>${esc(h.spot)}</td><td>${fmt(h.from)}</td><td>${fmt(h.to)}</td><td>${h.minutes}</td><td>${h.overdue ? '<span class="err">חריגה</span>' : ""}</td></tr>`).join("");
+};
+
+$("run").onclick = async () => { const d = await call("/check"); if (d) { showStatus(d); $("msg").textContent = "נבדק ונשמר"; } };
+
+function showStatus(st, err) {
+  $("spots").innerHTML = (st.spots || []).map(s =>
+    `<div class="spot"><b>${esc(s.name)}</b>${s.occupied ? `תפוס מ-${fmt(s.since)} · ${s.minutes} דק׳${s.overdue ? ' <span class="err">חריגה</span>' : ""}` : "פנוי"}</div>`
+  ).join("") + (err ? `<div class="spot err">בדיקה אחרונה נכשלה: ${esc(err)}</div>` : "") +
+    (!st.spots || !st.spots.length ? `<div class="spot">עוד לא הוגדר SPOTS</div>` : "");
+}
+
+function draw() {
+  if (!img) return;
+  cv.width = img.naturalWidth; cv.height = img.naturalHeight;
+  const W = cv.width, H = cv.height, lw = Math.max(2, W / 400);
+  ctx.drawImage(img, 0, 0);
+  [...(last.zones || []), ...newSpots].forEach(z => { poly(z.zone, "#38bdf8", lw, true); label(z.name, z.zone, "#38bdf8"); });
+  poly(draft.length ? draft : null, "#e879f9", lw, false, true);
+  last.vehicles.forEach((v, i) => {
+    const [x1, y1, x2, y2] = v.box;
+    const col = v.dup ? "#a78bfa" : !v.strong ? "#9ca3af" : v.spot ? "#22c55e" : "#f59e0b";
+    ctx.strokeStyle = col; ctx.lineWidth = lw * 1.5;
+    ctx.strokeRect(x1 * W, y1 * H, (x2 - x1) * W, (y2 - y1) * H);
+    ctx.beginPath(); ctx.arc((x1 + x2) / 2 * W, (y1 + 0.75 * (y2 - y1)) * H, lw * 3, 0, 7); ctx.fillStyle = col; ctx.fill();
+    const t = `#${i + 1} ${Math.round(v.score * 100)}%`;
+    ctx.font = `bold ${Math.max(14, W / 60)}px system-ui`;
+    const tw = ctx.measureText(t).width + 8, th = Math.max(18, W / 50);
+    ctx.fillStyle = col; ctx.fillRect(x1 * W, Math.max(0, y1 * H - th), tw, th);
+    ctx.fillStyle = "#000"; ctx.textAlign = "left"; ctx.textBaseline = "bottom";
+    ctx.fillText(t, x1 * W + 4, Math.max(th, y1 * H) - 2);
+  });
+}
+
+function label(text, zone, color) {
+  const W = cv.width, H = cv.height;
+  const cx = zone.reduce((a, p) => a + p[0], 0) / zone.length * W, cy = zone.reduce((a, p) => a + p[1], 0) / zone.length * H;
+  ctx.font = `bold ${Math.max(12, W / 60)}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  const tw = ctx.measureText(text).width + 10; ctx.fillStyle = "rgba(0,0,0,.6)"; ctx.fillRect(cx - tw / 2, cy - 11, tw, 22);
+  ctx.fillStyle = color; ctx.fillText(text, cx, cy);
+}
+
+function poly(pts, color, lw, closed, dots) {
+  if (!pts || !pts.length) return;
+  const W = cv.width, H = cv.height;
+  ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.setLineDash(closed ? [lw * 4, lw * 3] : []);
+  ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x * W, y * H) : ctx.moveTo(x * W, y * H));
+  if (closed || pts.length > 2) ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
+  if (dots) pts.forEach(([x, y]) => { ctx.beginPath(); ctx.arc(x * W, y * H, lw * 3, 0, 7); ctx.fillStyle = color; ctx.fill(); });
+}
+
+cv.onclick = e => {
+  if (!img) return;
+  const r = cv.getBoundingClientRect();
+  draft.push([+((e.clientX - r.left) / r.width).toFixed(3), +((e.clientY - r.top) / r.height).toFixed(3)]);
+  out(); draw();
+};
+$("add").onclick = () => {
+  const name = $("spotName").value.trim() || `חניה ${newSpots.length + 1}`;
+  if (draft.length < 3) { $("msg").className = "err"; $("msg").textContent = "צריך לפחות 3 נקודות"; return; }
+  newSpots.push({ name, zone: draft }); draft = []; $("spotName").value = ""; out(); draw();
+};
+$("undo").onclick = () => { draft.length ? draft.pop() : newSpots.pop(); out(); draw(); };
+$("clear").onclick = () => { draft = []; newSpots = []; out(); draw(); };
+$("copy").onclick = () => navigator.clipboard?.writeText($("out").textContent);
+function out() {
+  $("out").textContent = newSpots.length ? JSON.stringify(newSpots) : draft.length ? `(${draft.length} נקודות – תן שם ולחץ "הוסף חניה")` : "(לא סומן)";
+}
+</script>
+</body>
+</html>

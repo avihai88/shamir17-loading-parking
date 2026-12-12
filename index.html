@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>חניות פריקה וטעינה</title>
+<style>
+  :root { --bg:#f4f5f7; --card:#fff; --ink:#1d2433; --muted:#6b7280; --free:#16a34a; --warn:#d97706; --over:#dc2626; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif; background:var(--bg); color:var(--ink); padding:16px; }
+  .wrap { max-width:720px; margin:0 auto; }
+  h1 { font-size:1.25rem; margin:8px 0 4px; }
+  .sub { color:var(--muted); font-size:.9rem; margin-bottom:16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:14px; }
+  .card { background:var(--card); border-radius:18px; box-shadow:0 6px 24px rgba(0,0,0,.08); padding:20px; border-top:8px solid var(--free); }
+  .card.busy { border-top-color:var(--warn); }
+  .card.over { border-top-color:var(--over); background:#fef2f2; }
+  .name { font-weight:700; font-size:1.05rem; color:var(--muted); }
+  .state { font-size:2rem; font-weight:800; margin:6px 0 2px; }
+  .card:not(.busy):not(.over) .state { color:var(--free); }
+  .card.over .state { color:var(--over); }
+  .line { font-size:1rem; margin-top:4px; }
+  .big { font-size:2.6rem; font-weight:800; font-variant-numeric:tabular-nums; line-height:1.1; margin-top:8px; }
+  .bar { height:10px; border-radius:999px; background:#e5e7eb; overflow:hidden; margin-top:10px; }
+  .bar i { display:block; height:100%; background:var(--warn); }
+  .card.over .bar i { background:var(--over); }
+  .alert { margin-top:10px; font-weight:700; color:var(--over); }
+  .meta { margin-top:16px; font-size:.85rem; color:var(--muted); line-height:1.5; }
+  .err { color:var(--over); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>חניות פריקה וטעינה</h1>
+  <div class="sub" id="sub">חניה מותרת עד 60 דקות</div>
+  <div class="grid" id="grid"><div class="card"><div class="state">טוען…</div></div></div>
+  <div class="meta" id="meta"></div>
+  <div class="meta">המצב מתעדכן אוטומטית כל 2 דקות. רכב שנכנס לחניה מזוהה אחרי כ-5 דקות, ושעת החניה היא הרגע שבו נראה בה לראשונה. אף אחד לא צופה במצלמה, ולא נשמרים תמונות או מספרי רישוי.</div>
+</div>
+
+<script>
+// ---- settings ----
+const STATUS_URL = "https://shamir17-loading-parking.avihai88.workers.dev/";
+const REFRESH_S = 60;
+const WARN_BEFORE_MIN = 10; // amber -> show "almost" when this close to the limit
+// -------------------
+
+const $ = id => document.getElementById(id);
+const fmt = iso => new Date(iso).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Jerusalem" });
+const minsSince = iso => Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60000));
+const hm = m => m < 60 ? `${m} דק׳` : `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")} שע׳`;
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+let last = null;
+
+function render() {
+  if (!last) return;
+  const limit = last.limitMin || 60;
+  $("sub").textContent = `חניה מותרת עד ${limit} דקות`;
+  $("grid").innerHTML = last.spots.map(s => {
+    if (!s.occupied) {
+      return `<div class="card"><div class="name">${esc(s.name)}</div><div class="state">פנוי</div>` +
+        (s.freeSince ? `<div class="line">פנוי מ-${fmt(s.freeSince)}</div>` : "") + `</div>`;
+    }
+    const m = minsSince(s.since), over = m >= limit;
+    const pct = Math.min(100, Math.round(m / limit * 100));
+    return `<div class="card ${over ? "over" : "busy"}"><div class="name">${esc(s.name)}</div>` +
+      `<div class="state">${over ? "חריגה" : "תפוס"}</div>` +
+      `<div class="line">חנה ב-<b>${fmt(s.since)}</b></div>` +
+      `<div class="big">${hm(m)}</div>` +
+      `<div class="bar"><i style="width:${pct}%"></i></div>` +
+      (over ? `<div class="alert">חורג ב-${hm(m - limit)} מהזמן המותר</div>`
+            : m >= limit - WARN_BEFORE_MIN ? `<div class="line">נשארו ${limit - m} דק׳</div>` : "") +
+      `</div>`;
+  }).join("") || `<div class="card"><div class="state">עוד לא הוגדרו חניות</div></div>`;
+  const age = last.aliveAt ? minsSince(last.aliveAt) : null;
+  let meta = last.aliveAt ? `בדיקה אחרונה שנשמרה: ${fmt(last.aliveAt)}` : "";
+  let bad = false;
+  if (last.stale || !last.cameraOk) { bad = true; meta += `<br>${!last.cameraOk ? "המצלמה לא זמינה כרגע" : `אין עדכון כבר ${age} דק׳`} – המצב המוצג עלול להיות לא מעודכן`; }
+  $("meta").innerHTML = meta; $("meta").className = "meta" + (bad ? " err" : "");
+}
+
+async function refresh() {
+  try {
+    const r = await fetch(STATUS_URL + "?t=" + Date.now(), { cache: "no-store" });
+    const d = await r.json();
+    if (!d.ok) throw new Error("no data yet");
+    last = d; render();
+  } catch (e) {
+    if (!last) { $("grid").innerHTML = `<div class="card"><div class="state">לא זמין כרגע</div></div>`; }
+    $("meta").className = "meta err"; $("meta").textContent = "לא ניתן לטעון את המצב כרגע";
+  }
+}
+
+refresh();
+setInterval(refresh, REFRESH_S * 1000);
+setInterval(render, 20_000); // keep the minute counters moving between refreshes
+</script>
+</body>
+</html>
