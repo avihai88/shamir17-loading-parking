@@ -1,6 +1,6 @@
 # Shamir 17 – loading parking timer
 
-Shows, for each of the 2 loading/unloading parking spots seen by NVR camera **D6**, whether a car is
+Shows, for each of the 2 loading/unloading parking spots seen by NVR camera **D10**, whether a car is
 parked there, since when, and whether it has gone over the 60-minute limit. Nobody sees the video;
 no image or licence plate is stored.
 
@@ -11,7 +11,7 @@ no image or licence plate is stored.
 ## How it works
 
 A Cron Trigger runs every 2 minutes. The Worker takes one snapshot from the NVR
-(`/ISAPI/Streaming/channels/601/picture`), finds vehicles with Workers AI (`@cf/facebook/detr-resnet-50`)
+(`/ISAPI/Streaming/channels/1001/picture`), finds vehicles with Workers AI (`@cf/facebook/detr-resnet-50`)
 and decides for each spot whether a car is parked in it.
 
 Because people and cars often pass through the view:
@@ -26,11 +26,11 @@ Only the per-spot state (occupied, since when) and a history of times are kept, 
 - Bindings: Workers AI as `AI`, D1 database as `DB` (the Worker creates its table itself)
 - Trigger: cron `*/2 * * * *`
 - Secrets: `NVR_HOST`, `NVR_PORT`, `NVR_USER`, `NVR_PASS`, `ADMIN_KEY`
-- Plain variables: `NVR_CHANNEL` (601), `SPOTS` (drawn on the admin page), optional `LIMIT_MIN` (60),
+- Plain variables: `NVR_CHANNEL` (1001), `SPOTS` (drawn on the admin page), optional `LIMIT_MIN` (60),
   `MIN_SCORE` (0.6), `CONFIRM` (3), `RELEASE` (3)
 
 ## Privacy and security
 
-- Use a dedicated NVR Operator user with only Remote Live View for D6 – never the admin user.
+- Use a dedicated NVR Operator user with only Remote Live View for D10 – never the admin user.
 - Never commit the NVR address, port or passwords to this public repo.
 - Tell residents/committee about the camera-based timer and post a sign.

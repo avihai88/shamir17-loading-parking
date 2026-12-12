@@ -1,4 +1,4 @@
-// shamir17-loading-parking Cloudflare Worker: timers for the loading/unloading parking spots (camera D6)
+// shamir17-loading-parking Cloudflare Worker: timers for the loading/unloading parking spots (camera D10)
 //
 // A Cron Trigger runs a check every 2 minutes: one snapshot from the NVR, vehicle detection,
 // and for each spot "is a car parked here, and since when". Only that state is stored (in D1).
@@ -16,7 +16,7 @@
 //
 // Settings (Worker -> Settings -> Variables and secrets):
 //   NVR_HOST, NVR_PORT, NVR_USER, NVR_PASS, ADMIN_KEY   (secrets)
-//   NVR_CHANNEL  default 601 (D6 main stream)
+//   NVR_CHANNEL  default 1001 (D10 main stream)
 //   SPOTS        [{"name":"חניה 1","zone":[[x,y],...]},{"name":"חניה 2","zone":[...]}]  in 0..1
 //                A vehicle is in a spot when the point 3/4 down its box (centre) is inside the zone.
 //   LIMIT_MIN    default 60
@@ -280,7 +280,7 @@ function num(v, d) { const n = Number(v); return v === undefined || v === "" || 
 async function snapshot(env) {
   const host = env.NVR_HOST, port = Number(env.NVR_PORT || 80);
   if (!host || !env.NVR_USER || !env.NVR_PASS) throw new Error("NVR settings missing");
-  const path = `/ISAPI/Streaming/channels/${env.NVR_CHANNEL || "601"}/picture`;
+  const path = `/ISAPI/Streaming/channels/${env.NVR_CHANNEL || "1001"}/picture`;
 
   let r = await httpGet(host, port, path, null);
   if (r.status === 401) {
