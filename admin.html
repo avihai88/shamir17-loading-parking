@@ -106,6 +106,10 @@ $("go").onclick = async () => {
   last = d; hiresImg = null;
   img = new Image(); img.onload = () => { draw(); crops(); }; img.src = "data:image/jpeg;base64," + d.image;
   showStatus(d.status, d.lastError, d.stored, d.platesOn);
+  if (d.lastPlateRead) {
+    const r = d.lastPlateRead;
+    $("spots").insertAdjacentHTML("beforeend", `<div class="spot muted">קריאה אחרונה (${fmt(r.at)}, ${esc(r.spot)}): ${r.error ? `<span class="err">${esc(r.error)}</span>` : `"${esc(r.raw)}"${r.cropped ? " · מתמונה חדה חתוכה" : " · מתמונה מלאה"}`}</div>`);
+  }
   $("tbl").innerHTML = "<tr><th>#</th><th>סוג</th><th>ביטחון</th><th>חניה</th><th>כפילות</th></tr>" +
     d.vehicles.map((v, i) => `<tr><td>${i + 1}</td><td>${v.label}</td><td>${Math.round(v.score * 100)}%</td><td>${esc(v.spot || "")}</td><td>${v.dup ? "כן" : ""}</td></tr>`).join("");
   $("hist").innerHTML = "<tr><th>חניה</th><th>לוחית</th><th>הגיע</th><th>יצא</th><th>דקות</th><th></th></tr>" +

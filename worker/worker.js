@@ -148,8 +148,16 @@ export async function runCheck(env, force) {
       const name = Object.keys(next).find((n) => next[n].occupied && !next[n].plate && (next[n].plateTries || 0) < c.plateTries);
       if (name) {
         next[name].plateTries = (next[name].plateTries || 0) + 1;
-        try { next[name].plate = await readPlate(env, next[name].box); }
-        catch (e) { console.log("plate read failed:", String(e.message || e).slice(0, 200)); }
+        try {
+          const r = await readPlate(env, next[name].box);
+          next[name].plate = r.plate;
+          state.lastPlateRead = { at: now, spot: name, raw: r.raw, cropped: r.cropped }; // admin-only, for checking
+        } catch (e) {
+          const msg = String(e.message || e).slice(0, 200);
+          console.log("plate read failed:", msg);
+          state.lastPlateRead = { at: now, spot: name, error: msg };
+          if (/thank you for agreeing/i.test(msg)) next[name].plateTries--; // licence step, not a real try
+        }
       }
     }
     state.spots = next;
@@ -245,11 +253,15 @@ async function readPlate(env, box) {
   try { res = await run(); }
   catch (e) {
     if (licenceAgreed || !/agree/i.test(String(e.message || e))) throw e;
-    await env.AI.run(PLATE_MODEL, { prompt: "agree" }); // one-time acceptance of Meta's licence
+    // One-time acceptance of Meta's licence. Workers AI answers it with an error 5016
+    // "Thank you for agreeing to this model's terms", which means it worked.
+    try { await env.AI.run(PLATE_MODEL, { prompt: "agree" }); }
+    catch (e2) { if (!/thank you for agreeing/i.test(String(e2.message || e2))) throw e2; }
     licenceAgreed = true;
     res = await run();
   }
-  return cleanPlate(res?.response ?? res?.result?.response ?? res);
+  const raw = String(res?.response ?? res?.result?.response ?? JSON.stringify(res)).slice(0, 80);
+  return { plate: cleanPlate(raw), raw, cropped: !!crop };
 }
 
 export function publicStatus(state, env) {
@@ -293,6 +305,7 @@ async function debugView(env) {
     ok: true, updated: nowIso(), width: d.w, height: d.h, minScore: c.minScore, platesOn: c.plates,
     zones: c.spots, vehicles: d.vehicles, status: publicStatus(state, env),
     stored: state.spots, history: state.history.slice().reverse(), lastError: state.lastError,
+    lastPlateRead: state.lastPlateRead || null,
     image: toBase64(jpg),
   };
 }
