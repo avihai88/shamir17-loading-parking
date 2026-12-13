@@ -2,7 +2,11 @@
 //
 // A Cron Trigger runs a check every 2 minutes: one snapshot from the NVR, vehicle detection,
 // and for each spot "is a car parked here, and since when". Only that state is stored (in D1).
-// No image and no licence plate is ever stored or logged.
+// No image is ever stored or logged.
+//
+// Licence plates (only when PLATES=on): once a car is confirmed as parked, a vision model tries to
+// read its plate (up to PLATE_TRIES checks). The plate is kept with that parking in the admin-only
+// history and removed after PLATE_DAYS days. It never appears on the public page.
 //
 // Passing traffic: a spot only becomes "occupied" after the same car stays in the same place
 // for CONFIRM checks in a row, and only becomes "free" after it is missing for RELEASE checks
@@ -23,6 +27,9 @@
 //   MIN_SCORE    default 0.6
 //   CONFIRM      default 3 (checks in a row to call a spot occupied)
 //   RELEASE      default 3 (checks in a row to call it free again)
+//   PLATES       "on" to read licence plates (default off)
+//   PLATE_DAYS   default 30 (plates older than this are erased from the history)
+//   PLATE_TRIES  default 3 (checks used to try to read a parked car's plate)
 //   ADMIN_ORIGIN default https://avihai88.github.io
 // Bindings: Workers AI as AI, D1 database as DB (the Worker creates its one table itself).
 // Trigger:  cron "*/2 * * * *". It writes only when something changes, plus a heartbeat every 10 min.
@@ -31,6 +38,7 @@
 import { connect } from "cloudflare:sockets";
 
 const MODEL = "@cf/facebook/detr-resnet-50";
+const PLATE_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct";
 const VEHICLES = new Set(["car", "truck", "bus", "motorcycle"]);
 const KEY = "state";
 const HEARTBEAT_MS = 10 * 60_000;
@@ -87,6 +95,9 @@ function cfg(env) {
     minScore: num(env.MIN_SCORE, 0.6),
     confirm: num(env.CONFIRM, 3),
     release: num(env.RELEASE, 3),
+    plates: String(env.PLATES || "").toLowerCase() === "on",
+    plateDays: num(env.PLATE_DAYS, 30),
+    plateTries: num(env.PLATE_TRIES, 3),
     still: 0.6, // IoU between two checks for "the same car has not moved"
     same: 0.5,  // IoU with the parked car's box for "the parked car is still there"
   };
@@ -125,11 +136,22 @@ export async function runCheck(env, force) {
       next[sp.name] = s;
       if (ended) {
         const minutes = Math.round((Date.parse(ended.to) - Date.parse(ended.from)) / 60000);
-        state.history.push({ spot: sp.name, from: ended.from, to: ended.to, minutes, overdue: minutes > c.limit });
+        const h = { spot: sp.name, from: ended.from, to: ended.to, minutes, overdue: minutes > c.limit };
+        if (ended.plate) h.plate = ended.plate;
+        state.history.push(h);
+      }
+    }
+    // At most one plate reading per check, for a parked car whose plate is still unknown.
+    if (c.plates) {
+      const name = Object.keys(next).find((n) => next[n].occupied && !next[n].plate && (next[n].plateTries || 0) < c.plateTries);
+      if (name) {
+        next[name].plateTries = (next[name].plateTries || 0) + 1;
+        try { next[name].plate = await readPlate(env, jpg, next[name].box); }
+        catch (e) { console.log("plate read failed:", String(e.message || e).slice(0, 200)); }
       }
     }
     state.spots = next;
-    state.history = state.history.slice(-50);
+    state.history = forgetOldPlates(state.history.slice(-50), c.plateDays);
     state.lastOk = true;
     state.lastError = null;
   } catch (e) {
@@ -155,17 +177,53 @@ export function step(prev, box, now, c) {
     else if (box) { s.cand = box; s.candSince = now; s.streak = 1; }
     else { s.cand = null; s.candSince = null; s.streak = 0; }
     if (s.streak >= c.confirm) {
-      Object.assign(s, { occupied: true, since: s.candSince, box: s.cand, cand: null, candSince: null, streak: 0, miss: 0, missSince: null });
+      Object.assign(s, { occupied: true, since: s.candSince, box: s.cand, cand: null, candSince: null, streak: 0, miss: 0, missSince: null, plate: null, plateTries: 0 });
     }
   } else {
     if (box && iou(box, s.box) >= c.same) { s.box = box; s.miss = 0; s.missSince = null; }
     else { if (!s.miss) s.missSince = now; s.miss++; }
     if (s.miss >= c.release) {
-      ended = { from: s.since, to: s.missSince };
-      Object.assign(s, { occupied: false, since: s.missSince, box: null, miss: 0, missSince: null });
+      ended = { from: s.since, to: s.missSince, plate: s.plate || null };
+      Object.assign(s, { occupied: false, since: s.missSince, box: null, miss: 0, missSince: null, plate: null, plateTries: 0 });
     }
   }
   return { s, ended };
+}
+
+// ---------- licence plates (admin only) ----------
+
+export function forgetOldPlates(history, days) {
+  const cutoff = Date.now() - days * 86_400_000;
+  return history.map((h) => (h.plate && Date.parse(h.to) < cutoff ? { ...h, plate: undefined } : h));
+}
+
+export function cleanPlate(text) {
+  const t = String(text || "").toUpperCase();
+  if (/UNKNOWN|NONE|CAN.?T|CANNOT|NOT VISIBLE|UNREADABLE/.test(t)) return null;
+  const m = t.replace(/(\d)[\s.\-–]+(?=\d)/g, "$1").match(/(?:^|\D)(\d{7,8})(?!\d)/); // Israeli plates: exactly 7 or 8 digits
+  if (!m) return null;
+  const d = m[1];
+  return d.length === 7 ? `${d.slice(0, 2)}-${d.slice(2, 5)}-${d.slice(5)}` : `${d.slice(0, 3)}-${d.slice(3, 5)}-${d.slice(5)}`;
+}
+
+let licenceAgreed = false;
+async function readPlate(env, jpg, box) {
+  const pct = (v) => Math.round(v * 100);
+  const prompt =
+    `This is a parking camera image. Look only at the vehicle inside the area from ${pct(box[0])}% to ${pct(box[2])}% ` +
+    `of the image width and from ${pct(box[1])}% to ${pct(box[3])}% of the image height. ` +
+    `Read its licence plate (Israeli plate: yellow, 7 or 8 digits). ` +
+    `Reply with the digits only. If you cannot read every digit with confidence, reply UNKNOWN.`;
+  const run = () => env.AI.run(PLATE_MODEL, { prompt, image: [...jpg], max_tokens: 20, temperature: 0 });
+  let res;
+  try { res = await run(); }
+  catch (e) {
+    if (licenceAgreed || !/agree/i.test(String(e.message || e))) throw e;
+    await env.AI.run(PLATE_MODEL, { prompt: "agree" }); // one-time acceptance of Meta's licence
+    licenceAgreed = true;
+    res = await run();
+  }
+  return cleanPlate(res?.response ?? res?.result?.response ?? res);
 }
 
 export function publicStatus(state, env) {
@@ -178,6 +236,7 @@ export function publicStatus(state, env) {
     aliveAt: state.aliveAt,
     cameraOk: state.lastOk !== false,
     stale: !alive,
+    platesRead: c.plates,
     spots: c.spots.map((sp) => {
       const s = state.spots[sp.name] || {};
       const minutes = s.occupied && s.since ? Math.floor((now - Date.parse(s.since)) / 60000) : null;
@@ -200,7 +259,7 @@ async function debugView(env) {
   const d = await detect(env, jpg, c);
   bestPerSpot(d.vehicles, c.spots);
   return {
-    ok: true, updated: nowIso(), width: d.w, height: d.h, minScore: c.minScore,
+    ok: true, updated: nowIso(), width: d.w, height: d.h, minScore: c.minScore, platesOn: c.plates,
     zones: c.spots, vehicles: d.vehicles, status: publicStatus(state, env),
     stored: state.spots, history: state.history.slice().reverse(), lastError: state.lastError,
     image: toBase64(jpg),

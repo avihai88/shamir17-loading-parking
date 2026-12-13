@@ -38,7 +38,7 @@
   <div class="sub" id="sub">חניה מותרת עד 60 דקות</div>
   <div class="grid" id="grid"><div class="card"><div class="state">טוען…</div></div></div>
   <div class="meta" id="meta"></div>
-  <div class="meta">המצב מתעדכן אוטומטית כל 2 דקות. רכב שנכנס לחניה מזוהה אחרי כ-5 דקות, ושעת החניה היא הרגע שבו נראה בה לראשונה. אף אחד לא צופה במצלמה, ולא נשמרים תמונות או מספרי רישוי.</div>
+  <div class="meta">המצב מתעדכן אוטומטית כל 2 דקות. רכב שנכנס לחניה מזוהה אחרי כ-5 דקות, ושעת החניה היא הרגע שבו נראה בה לראשונה. אף אחד לא צופה במצלמה ולא נשמרות תמונות. <span id="privacy">מספרי רישוי לא נקראים.</span></div>
 </div>
 
 <script>
@@ -59,6 +59,9 @@ function render() {
   if (!last) return;
   const limit = last.limitMin || 60;
   $("sub").textContent = `חניה מותרת עד ${limit} דקות`;
+  $("privacy").textContent = last.platesRead
+    ? "מספר הרישוי של רכב שחונה נקרא אוטומטית ונשמר לוועד הבית בלבד ל-30 יום, לצורך אכיפת זמן החניה."
+    : "מספרי רישוי לא נקראים.";
   $("grid").innerHTML = last.spots.map(s => {
     if (!s.occupied) {
       return `<div class="card"><div class="name">${esc(s.name)}</div><div class="state">פנוי</div>` +
