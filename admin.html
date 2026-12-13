@@ -70,7 +70,7 @@
 
   <h1 style="margin-top:22px">היסטוריה (50 החניות האחרונות)</h1>
   <table id="hist"></table>
-  <p class="muted">התמונה מוצגת רק בדפדפן שלך ולא נשמרת בשום מקום. כשקריאת הלוחיות פעילה, מספר הרישוי נשמר עם החניה בהיסטוריה הזו בלבד (לא בדף הציבורי) ונמחק אוטומטית אחרי 30 יום.</p>
+  <p class="muted">התמונה מוצגת רק בדפדפן שלך ולא נשמרת בשום מקום. לוחית עם "?" היא הצעה לא ודאית של הבינה המלאכותית – אפשר לתקן אותה בתיבה שלידה (השאר ריק ושמור כדי למחוק). כשקריאת הלוחיות פעילה, מספר הרישוי נשמר עם החניה בהיסטוריה הזו בלבד (לא בדף הציבורי) ונמחק אוטומטית אחרי 30 יום.</p>
 </div>
 
 <script>
@@ -110,12 +110,14 @@ $("go").onclick = async () => {
   showStatus(d.status, d.lastError, d.stored, d.platesOn);
   if (d.lastPlateRead) {
     const r = d.lastPlateRead;
-    $("spots").insertAdjacentHTML("beforeend", `<div class="spot muted">קריאה אחרונה (${fmt(r.at)}, ${esc(r.spot)}): ${r.error ? `<span class="err">${esc(r.error)}</span>` : `"${esc(r.raw)}"${r.cropped ? " · מתמונה חדה חתוכה" : " · מתמונה מלאה"}`}</div>`);
+    const reads = r.error ? `<span class="err">${esc(r.error)}</span>`
+      : (r.reads || [{ raw: r.raw }]).map(q => `${esc(q.model || "")}: "${esc(q.error || q.raw)}"`).join(" · ") + (r.cropped ? " · מתמונה חדה חתוכה" : " · מתמונה מלאה");
+    $("spots").insertAdjacentHTML("beforeend", `<div class="spot muted" style="direction:ltr;text-align:right">קריאה אחרונה (${fmt(r.at)}, ${esc(r.spot)}): ${reads}</div>`);
   }
   $("tbl").innerHTML = "<tr><th>#</th><th>סוג</th><th>ביטחון</th><th>חניה</th><th>כפילות</th></tr>" +
     d.vehicles.map((v, i) => `<tr><td>${i + 1}</td><td>${v.label}</td><td>${Math.round(v.score * 100)}%</td><td>${esc(v.spot || "")}</td><td>${v.dup ? "כן" : ""}</td></tr>`).join("");
   $("hist").innerHTML = "<tr><th>חניה</th><th>לוחית</th><th>הגיע</th><th>יצא</th><th>דקות</th><th></th></tr>" +
-    (d.history || []).map(h => `<tr><td>${esc(h.spot)}</td><td>${h.plate ? `<span class="plate">${esc(h.plate)}</span>` : ""}</td><td>${fmt(h.from)}</td><td>${fmt(h.to)}</td><td>${h.minutes}</td><td>${h.overdue ? '<span class="err">חריגה</span>' : ""}</td></tr>`).join("");
+    (d.history || []).map(h => `<tr><td>${esc(h.spot)}</td><td>${plateEditor(h.spot, h.plate, h.plateSure, h.from)}</td><td>${fmt(h.from)}</td><td>${fmt(h.to)}</td><td>${h.minutes}</td><td>${h.overdue ? '<span class="err">חריגה</span>' : ""}</td></tr>`).join("");
 };
 
 $("ptest").onclick = async () => {
@@ -129,12 +131,34 @@ $("ptest").onclick = async () => {
 
 $("run").onclick = async () => { const d = await call("/check"); if (d) { showStatus(d); $("msg").textContent = "נבדק ונשמר"; } };
 
+// Plate label (with "?" when the AI was not sure) plus a box to correct it by hand.
+function plateEditor(spot, plate, sure, from) {
+  const label = plate ? `<span class="plate">${esc(plate)}</span>${sure ? "" : ' <b class="err" title="הצעה לא ודאית">לא ודאי</b>'} ` : "";
+  return `${label}<input class="pin" data-spot="${esc(spot)}" data-from="${esc(from || "")}" placeholder="תיקון" ` +
+    `style="min-width:0;width:110px;padding:3px 6px;direction:ltr" value=""><button class="ghost psave" style="padding:3px 8px">שמור</button>`;
+}
+
+document.addEventListener("click", async e => {
+  if (!e.target.classList.contains("psave")) return;
+  const input = e.target.previousElementSibling;
+  const k = key(); if (!k) return;
+  const body = { spot: input.dataset.spot, plate: input.value.trim() };
+  if (input.dataset.from) body.from = input.dataset.from;
+  try {
+    const r = await fetch(WORKER + "/plate", { method: "POST", headers: { "X-Admin-Key": k, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || ("HTTP " + r.status));
+    $("msg").className = "muted"; $("msg").textContent = d.plate ? `נשמר: ${d.plate}` : "הלוחית נמחקה";
+    $("go").click();
+  } catch (err) { $("msg").className = "err"; $("msg").textContent = "שגיאה: " + err.message; }
+});
+
 function showStatus(st, err, stored, platesOn) {
   const plateOf = s => {
     if (!s.occupied || !stored || !stored[s.name]) return "";
     const p = stored[s.name];
-    if (p.plate) return ` · <span class="plate">${esc(p.plate)}</span>`;
-    return platesOn ? ` · לוחית: ${p.plateTries ? "לא נקראה" : "עוד לא נבדקה"}` : "";
+    const note = !p.plate && platesOn ? `<span class="muted">${p.plateTries ? "לא נקראה" : "עוד לא נבדקה"}</span> ` : "";
+    return `<div style="margin-top:6px">${note}${plateEditor(s.name, p.plate, p.plateSure)}</div>`;
   };
   $("spots").innerHTML = (st.spots || []).map(s =>
     `<div class="spot"><b>${esc(s.name)}</b>${s.occupied ? `תפוס מ-${fmt(s.since)} · ${s.minutes} דק׳${s.overdue ? ' <span class="err">חריגה</span>' : ""}${plateOf(s)}` : "פנוי"}</div>`

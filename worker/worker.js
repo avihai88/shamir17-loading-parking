@@ -31,6 +31,9 @@
 //   PLATE_DAYS   default 30 (plates older than this are erased from the history)
 //   PLATE_TRIES  default 3 (checks used to try to read a parked car's plate)
 //   PLATE_RES    default 2560x1440 (size asked from the NVR for the plate snapshot)
+//   PLATE_MODELS comma list of Workers AI vision models asked each round (default llama-4-scout, llama-3.2)
+//                A plate counts as sure only when two readings agree; otherwise it is a "?" suggestion.
+// POST /plate  {spot, plate} or {spot, from, plate} (admin only): correct a plate by hand.
 // Optional binding: Images as IMAGES, to crop the car out of the sharp snapshot before reading.
 //   ADMIN_ORIGIN default https://avihai88.github.io
 // Bindings: Workers AI as AI, D1 database as DB (the Worker creates its one table itself).
@@ -40,7 +43,7 @@
 import { connect } from "cloudflare:sockets";
 
 const MODEL = "@cf/facebook/detr-resnet-50";
-const PLATE_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct";
+const DEFAULT_PLATE_MODELS = "@cf/meta/llama-4-scout-17b-16e-instruct,@cf/meta/llama-3.2-11b-vision-instruct";
 const VEHICLES = new Set(["car", "truck", "bus", "motorcycle"]);
 const KEY = "state";
 const HEARTBEAT_MS = 10 * 60_000;
@@ -52,7 +55,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const adminOrigin = env.ADMIN_ORIGIN || "https://avihai88.github.io";
-    const adminPath = url.pathname === "/debug" || url.pathname === "/check" || url.pathname === "/platetest";
+    const adminPath = ["/debug", "/check", "/platetest", "/plate"].includes(url.pathname);
 
     if (request.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }), adminPath ? adminOrigin : "*");
@@ -63,6 +66,9 @@ export default {
         return withCors(json({ ok: false, error: "unauthorized" }, 401), adminOrigin);
       }
       try {
+        if (url.pathname === "/plate" && request.method === "POST") {
+          return withCors(json(await setPlate(env, await request.json())), adminOrigin);
+        }
         if (url.pathname === "/platetest") {
           return withCors(json(await plateTest(env)), adminOrigin);
         }
@@ -103,6 +109,7 @@ function cfg(env) {
     plates: String(env.PLATES || "").toLowerCase() === "on",
     plateDays: num(env.PLATE_DAYS, 30),
     plateTries: num(env.PLATE_TRIES, 3),
+    plateModels: String(env.PLATE_MODELS || DEFAULT_PLATE_MODELS).split(",").map((x) => x.trim()).filter(Boolean),
     still: 0.6, // IoU between two checks for "the same car has not moved"
     same: 0.5,  // IoU with the parked car's box for "the parked car is still there"
   };
@@ -142,24 +149,29 @@ export async function runCheck(env, force) {
       if (ended) {
         const minutes = Math.round((Date.parse(ended.to) - Date.parse(ended.from)) / 60000);
         const h = { spot: sp.name, from: ended.from, to: ended.to, minutes, overdue: minutes > c.limit };
-        if (ended.plate) h.plate = ended.plate;
+        if (ended.plate) { h.plate = ended.plate; h.plateSure = !!ended.plateSure; if (ended.plateManual) h.plateManual = true; }
         state.history.push(h);
       }
     }
-    // At most one plate reading per check, for a parked car whose plate is still unknown.
+    // At most one plate reading round per check, for a parked car whose plate is not settled yet.
+    // A plate counts as sure only when two readings (any model, any round) agree exactly.
     if (c.plates) {
-      const name = Object.keys(next).find((n) => next[n].occupied && !next[n].plate && (next[n].plateTries || 0) < c.plateTries);
+      const name = Object.keys(next).find((n) => {
+        const x = next[n];
+        return x.occupied && !x.plateSure && !x.plateManual && (x.plateTries || 0) < c.plateTries;
+      });
       if (name) {
-        next[name].plateTries = (next[name].plateTries || 0) + 1;
+        const x = next[name];
+        x.plateTries = (x.plateTries || 0) + 1;
         try {
-          const r = await readPlate(env, next[name].box);
-          next[name].plate = r.plate;
-          state.lastPlateRead = { at: now, spot: name, raw: r.raw, cropped: r.cropped }; // admin-only, for checking
+          const r = await readPlate(env, x.box, c.plateModels);
+          x.plateReads = [...(x.plateReads || []), ...r.reads.map((q) => q.plate).filter(Boolean)].slice(-12);
+          settlePlate(x, x.plateTries >= c.plateTries);
+          state.lastPlateRead = { at: now, spot: name, cropped: r.cropped, reads: r.reads }; // admin-only, for checking
         } catch (e) {
           const msg = String(e.message || e).slice(0, 200);
           console.log("plate read failed:", msg);
           state.lastPlateRead = { at: now, spot: name, error: msg };
-          if (/thank you for agreeing/i.test(msg)) next[name].plateTries--; // licence step, not a real try
         }
       }
     }
@@ -190,20 +202,51 @@ export function step(prev, box, now, c) {
     else if (box) { s.cand = box; s.candSince = now; s.streak = 1; }
     else { s.cand = null; s.candSince = null; s.streak = 0; }
     if (s.streak >= c.confirm) {
-      Object.assign(s, { occupied: true, since: s.candSince, box: s.cand, cand: null, candSince: null, streak: 0, miss: 0, missSince: null, plate: null, plateTries: 0 });
+      Object.assign(s, { occupied: true, since: s.candSince, box: s.cand, cand: null, candSince: null, streak: 0, miss: 0, missSince: null, ...NO_PLATE });
     }
   } else {
     if (box && iou(box, s.box) >= c.same) { s.box = box; s.miss = 0; s.missSince = null; }
     else { if (!s.miss) s.missSince = now; s.miss++; }
     if (s.miss >= c.release) {
-      ended = { from: s.since, to: s.missSince, plate: s.plate || null };
-      Object.assign(s, { occupied: false, since: s.missSince, box: null, miss: 0, missSince: null, plate: null, plateTries: 0 });
+      ended = { from: s.since, to: s.missSince, plate: s.plate || null, plateSure: !!s.plateSure, plateManual: !!s.plateManual };
+      Object.assign(s, { occupied: false, since: s.missSince, box: null, miss: 0, missSince: null, ...NO_PLATE });
     }
   }
   return { s, ended };
 }
 
 // ---------- licence plates (admin only) ----------
+
+const NO_PLATE = { plate: null, plateSure: false, plateManual: false, plateReads: [], plateTries: 0 };
+
+// Two equal readings make a plate sure. When the tries are used up without agreement, keep the most
+// frequent reading as an unsure suggestion (shown with "?" for the admin to confirm or correct).
+export function settlePlate(x, last) {
+  const counts = {};
+  for (const p of x.plateReads || []) counts[p] = (counts[p] || 0) + 1;
+  const best = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+  if (best && best[1] >= 2) { x.plate = best[0]; x.plateSure = true; }
+  else if (best) { x.plate = best[0]; x.plateSure = false; }
+  else if (last) { x.plate = null; x.plateSure = false; }
+}
+
+// Admin correction: {spot, plate} for a car parked now, or {spot, from, plate} for a history entry.
+// An empty plate clears it.
+async function setPlate(env, body) {
+  const raw = String(body?.plate ?? "").trim();
+  const plate = raw ? cleanPlate(raw) : null;
+  if (raw && !plate) return { ok: false, error: "מספר רישוי צריך 7 או 8 ספרות" };
+  const state = await load(env);
+  let target = null;
+  if (body?.from) target = state.history.find((h) => h.spot === body.spot && h.from === body.from);
+  else target = state.spots[body?.spot];
+  if (!target) return { ok: false, error: "not found" };
+  if (plate) Object.assign(target, { plate, plateSure: true, plateManual: true });
+  else { delete target.plate; target.plateSure = false; target.plateManual = !body?.from; }
+  await save(env, state);
+  readCache = null;
+  return { ok: true, plate };
+}
 
 export function forgetOldPlates(history, days) {
   const cutoff = Date.now() - days * 86_400_000;
@@ -222,25 +265,49 @@ export function cleanPlate(text) {
 // Admin test: the same sharp crop of each parked car, sent to several vision models.
 // Returns only the models' raw answers, so you can compare them with the real plate.
 const TEST_MODELS = [
-  { id: "@cf/meta/llama-3.2-11b-vision-instruct", kind: "prompt" },
-  { id: "@cf/meta/llama-4-scout-17b-16e-instruct", kind: "messages" },
-  { id: "@cf/google/gemma-4-26b-a4b-it", kind: "messages" },
-  { id: "@cf/google/gemma-3-12b-it", kind: "messages" },
-  { id: "@cf/mistralai/mistral-small-3.1-24b-instruct", kind: "messages" },
-  { id: "@cf/moondream/moondream3.1-9B-A2B", kind: "moondream" },
-];
-const PLATE_Q = "Read the licence plate of this car (Israeli plate: yellow, 7 or 8 digits). Reply with the digits only. If you cannot read every digit with confidence, reply UNKNOWN.";
+  "@cf/meta/llama-3.2-11b-vision-instruct",
+  "@cf/meta/llama-4-scout-17b-16e-instruct",
+  "@cf/google/gemma-4-26b-a4b-it",
+  "@cf/mistralai/mistral-small-3.1-24b-instruct",
+  "@cf/moondream/moondream3.1-9B-A2B",
+].map((id) => ({ id, kind: modelKind(id) }));
+const PLATE_Q =
+  "Read the licence plate of this car. Israeli plates are yellow with black digits, written either NN-NNN-NN (7 digits) " +
+  "or NNN-NN-NNN (8 digits). Copy exactly the digits you see, in the same groups with dashes, and do not guess or add digits. " +
+  "If any digit is unclear, reply UNKNOWN.";
 
+export function modelKind(id) {
+  if (id.includes("llama-3.2")) return "prompt";
+  if (id.includes("moondream")) return "moondream";
+  return "messages";
+}
+
+const agreed = new Set();
 export async function askModel(env, m, jpg, question = PLATE_Q) {
   const dataUri = "data:image/jpeg;base64," + toBase64(jpg);
+  const reasoning = /gemma-4|qwq|deepseek-r1/.test(m.id); // these think first and need room to answer
+  const run = () => {
+    if (m.kind === "prompt") return env.AI.run(m.id, { prompt: question, image: [...jpg], max_tokens: 30, temperature: 0 });
+    if (m.kind === "moondream") return env.AI.run(m.id, { task: "query", image: dataUri, question });
+    return env.AI.run(m.id, {
+      messages: [{ role: "user", content: [{ type: "text", text: question }, { type: "image_url", image_url: { url: dataUri } }] }],
+      max_tokens: reasoning ? 1500 : 30, temperature: 0,
+    });
+  };
   let res;
-  if (m.kind === "prompt") res = await env.AI.run(m.id, { prompt: question, image: [...jpg], max_tokens: 30, temperature: 0 });
-  else if (m.kind === "moondream") res = await env.AI.run(m.id, { task: "query", image: dataUri, question, reasoning: false, temperature: 0, max_tokens: 30 });
-  else res = await env.AI.run(m.id, {
-    messages: [{ role: "user", content: [{ type: "text", text: question }, { type: "image_url", image_url: { url: dataUri } }] }],
-    max_tokens: 30, temperature: 0,
-  });
-  const text = res?.answer ?? res?.response ?? res?.result?.response ?? res?.choices?.[0]?.message?.content ?? JSON.stringify(res);
+  try { res = await run(); }
+  catch (e) {
+    if (agreed.has(m.id) || !/agree/i.test(String(e.message || e))) throw e;
+    // One-time licence acceptance (Meta models). Workers AI answers it with error 5016
+    // "Thank you for agreeing to this model's terms", which means it worked.
+    try { await env.AI.run(m.id, { prompt: "agree" }); }
+    catch (e2) { if (!/thank you for agreeing/i.test(String(e2.message || e2))) throw e2; }
+    agreed.add(m.id);
+    res = await run();
+  }
+  const msg = res?.choices?.[0]?.message;
+  const text = res?.answer ?? res?.result?.answer ?? res?.response ?? res?.result?.response ?? msg?.content ??
+    (msg?.reasoning_content ? "(no final answer) " + msg.reasoning_content.slice(-60) : null) ?? JSON.stringify(res).slice(0, 200);
   return String(typeof text === "string" ? text : JSON.stringify(text)).slice(0, 120);
 }
 
@@ -253,7 +320,7 @@ async function plateTest(env) {
   const results = [];
   for (const sp of parked) {
     const box = state.spots[sp.name].box;
-    const variants = [["car", await cropCar(env, big, box)], ["plate area", await cropCar(env, big, box, true)]];
+    const variants = [["plate area", await cropCar(env, big, box, true)]];
     for (const [variant, crop] of variants) {
       if (!crop) { results.push({ spot: sp.name, variant, error: "crop failed" }); continue; }
       for (const m of TEST_MODELS) {
@@ -292,33 +359,21 @@ async function cropCar(env, jpg, box, plateArea = false) {
   }
 }
 
-let licenceAgreed = false;
-async function readPlate(env, box) {
+// One reading round: one sharp snapshot, the plate area of the car cropped and enlarged, asked to each model.
+async function readPlate(env, box, models) {
   const big = await snapshot(env, true);
-  const crop = await cropCar(env, big, box);
-  const pct = (v) => Math.round(v * 100);
-  const where = crop
-    ? "This is a close-up of one parked car from a parking camera."
-    : `This is a parking camera image. Look only at the vehicle inside the area from ${pct(box[0])}% to ${pct(box[2])}% ` +
-      `of the image width and from ${pct(box[1])}% to ${pct(box[3])}% of the image height.`;
-  const prompt =
-    `${where} Read its licence plate (Israeli plate: yellow, 7 or 8 digits). ` +
-    `Reply with the digits only. If you cannot read every digit with confidence, reply UNKNOWN.`;
-  const image = [...(crop || big)];
-  const run = () => env.AI.run(PLATE_MODEL, { prompt, image, max_tokens: 20, temperature: 0 });
-  let res;
-  try { res = await run(); }
-  catch (e) {
-    if (licenceAgreed || !/agree/i.test(String(e.message || e))) throw e;
-    // One-time acceptance of Meta's licence. Workers AI answers it with an error 5016
-    // "Thank you for agreeing to this model's terms", which means it worked.
-    try { await env.AI.run(PLATE_MODEL, { prompt: "agree" }); }
-    catch (e2) { if (!/thank you for agreeing/i.test(String(e2.message || e2))) throw e2; }
-    licenceAgreed = true;
-    res = await run();
+  const crop = await cropCar(env, big, box, true);
+  const img = crop || big;
+  const reads = [];
+  for (const id of models) {
+    try {
+      const raw = await askModel(env, { id, kind: modelKind(id) }, img);
+      reads.push({ model: id.split("/").pop(), raw: raw.slice(0, 60), plate: cleanPlate(raw) });
+    } catch (e) {
+      reads.push({ model: id.split("/").pop(), error: String(e.message || e).slice(0, 100) });
+    }
   }
-  const raw = String(res?.response ?? res?.result?.response ?? JSON.stringify(res)).slice(0, 80);
-  return { plate: cleanPlate(raw), raw, cropped: !!crop };
+  return { reads, cropped: !!crop };
 }
 
 export function publicStatus(state, env) {
@@ -629,8 +684,8 @@ function json(obj, status = 200) {
 }
 function withCors(res, origin) {
   res.headers.set("Access-Control-Allow-Origin", origin);
-  res.headers.set("Access-Control-Allow-Headers", "X-Admin-Key");
-  res.headers.set("Access-Control-Allow-Methods", "GET, OPTIONS");
+  res.headers.set("Access-Control-Allow-Headers", "X-Admin-Key, Content-Type");
+  res.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.headers.set("Vary", "Origin");
   return res;
 }
