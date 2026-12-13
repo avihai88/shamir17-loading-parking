@@ -30,6 +30,8 @@
 //   PLATES       "on" to read licence plates (default off)
 //   PLATE_DAYS   default 30 (plates older than this are erased from the history)
 //   PLATE_TRIES  default 3 (checks used to try to read a parked car's plate)
+//   PLATE_RES    default 2560x1440 (size asked from the NVR for the plate snapshot)
+// Optional binding: Images as IMAGES, to crop the car out of the sharp snapshot before reading.
 //   ADMIN_ORIGIN default https://avihai88.github.io
 // Bindings: Workers AI as AI, D1 database as DB (the Worker creates its one table itself).
 // Trigger:  cron "*/2 * * * *". It writes only when something changes, plus a heartbeat every 10 min.
@@ -146,7 +148,7 @@ export async function runCheck(env, force) {
       const name = Object.keys(next).find((n) => next[n].occupied && !next[n].plate && (next[n].plateTries || 0) < c.plateTries);
       if (name) {
         next[name].plateTries = (next[name].plateTries || 0) + 1;
-        try { next[name].plate = await readPlate(env, jpg, next[name].box); }
+        try { next[name].plate = await readPlate(env, next[name].box); }
         catch (e) { console.log("plate read failed:", String(e.message || e).slice(0, 200)); }
       }
     }
@@ -206,15 +208,39 @@ export function cleanPlate(text) {
   return d.length === 7 ? `${d.slice(0, 2)}-${d.slice(2, 5)}-${d.slice(5)}` : `${d.slice(0, 3)}-${d.slice(3, 5)}-${d.slice(5)}`;
 }
 
+// Crop of one car out of the sharp snapshot, via the Images binding (IMAGES). null if unavailable.
+async function cropCar(env, jpg, box) {
+  if (!env.IMAGES) return null;
+  const { w, h } = jpegSize(jpg);
+  if (!w || !h) return null;
+  const pad = 0.1;
+  const x1 = Math.max(0, box[0] - (box[2] - box[0]) * pad), x2 = Math.min(1, box[2] + (box[2] - box[0]) * pad);
+  const y1 = Math.max(0, box[1] - (box[3] - box[1]) * pad), y2 = Math.min(1, box[3] + (box[3] - box[1]) * pad);
+  const trim = { left: Math.round(x1 * w), top: Math.round(y1 * h), width: Math.round((x2 - x1) * w), height: Math.round((y2 - y1) * h) };
+  try {
+    const stream = new Blob([jpg]).stream();
+    const out = await env.IMAGES.input(stream).transform({ trim }).output({ format: "image/jpeg", quality: 92 });
+    return new Uint8Array(await out.response().arrayBuffer());
+  } catch (e) {
+    console.log("crop failed:", String(e.message || e).slice(0, 200));
+    return null;
+  }
+}
+
 let licenceAgreed = false;
-async function readPlate(env, jpg, box) {
+async function readPlate(env, box) {
+  const big = await snapshot(env, true);
+  const crop = await cropCar(env, big, box);
   const pct = (v) => Math.round(v * 100);
+  const where = crop
+    ? "This is a close-up of one parked car from a parking camera."
+    : `This is a parking camera image. Look only at the vehicle inside the area from ${pct(box[0])}% to ${pct(box[2])}% ` +
+      `of the image width and from ${pct(box[1])}% to ${pct(box[3])}% of the image height.`;
   const prompt =
-    `This is a parking camera image. Look only at the vehicle inside the area from ${pct(box[0])}% to ${pct(box[2])}% ` +
-    `of the image width and from ${pct(box[1])}% to ${pct(box[3])}% of the image height. ` +
-    `Read its licence plate (Israeli plate: yellow, 7 or 8 digits). ` +
+    `${where} Read its licence plate (Israeli plate: yellow, 7 or 8 digits). ` +
     `Reply with the digits only. If you cannot read every digit with confidence, reply UNKNOWN.`;
-  const run = () => env.AI.run(PLATE_MODEL, { prompt, image: [...jpg], max_tokens: 20, temperature: 0 });
+  const image = [...(crop || big)];
+  const run = () => env.AI.run(PLATE_MODEL, { prompt, image, max_tokens: 20, temperature: 0 });
   let res;
   try { res = await run(); }
   catch (e) {
@@ -258,7 +284,12 @@ async function debugView(env) {
   const jpg = await snapshot(env);
   const d = await detect(env, jpg, c);
   bestPerSpot(d.vehicles, c.spots);
+  let hires = null;
+  if (c.plates && d.vehicles.some((v) => v.spot)) {
+    try { hires = toBase64(await snapshot(env, true)); } catch (e) { console.log("hires failed:", String(e.message || e)); }
+  }
   return {
+    hires,
     ok: true, updated: nowIso(), width: d.w, height: d.h, minScore: c.minScore, platesOn: c.plates,
     zones: c.spots, vehicles: d.vehicles, status: publicStatus(state, env),
     stored: state.spots, history: state.history.slice().reverse(), lastError: state.lastError,
@@ -336,10 +367,15 @@ function num(v, d) { const n = Number(v); return v === undefined || v === "" || 
 
 // ---------- NVR snapshot over a raw TCP socket (Workers fetch() can't use IP:port) ----------
 
-async function snapshot(env) {
+// hires=false: the NVR's default small snapshot (704x576 here), enough for finding cars.
+// hires=true:  ask for PLATE_RES (default 2560x1440); the NVR answers with the largest it has
+//              (1920x1080 for D10). Used only to read a plate, once per parked car.
+async function snapshot(env, hires = false) {
   const host = env.NVR_HOST, port = Number(env.NVR_PORT || 80);
   if (!host || !env.NVR_USER || !env.NVR_PASS) throw new Error("NVR settings missing");
-  const path = `/ISAPI/Streaming/channels/${env.NVR_CHANNEL || "1001"}/picture`;
+  const [rw, rh] = String(env.PLATE_RES || "2560x1440").split("x").map(Number);
+  const path = `/ISAPI/Streaming/channels/${env.NVR_CHANNEL || "1001"}/picture` +
+    (hires ? `?videoResolutionWidth=${rw}&videoResolutionHeight=${rh}` : "");
 
   let r = await httpGet(host, port, path, null);
   if (r.status === 401) {

@@ -33,7 +33,9 @@ Only the per-spot state (occupied, since when) and a history of times are kept, 
 
 ## Licence plates
 
-Off by default. With `PLATES=on`, once a car is confirmed as parked the Worker asks
+Off by default. With `PLATES=on`, once a car is confirmed as parked the Worker takes one sharp
+snapshot (it asks the NVR for `PLATE_RES`, 2560x1440; the NVR sends 1920x1080 for D10, against 704x576
+for the normal snapshot), crops the car out of it with the Images binding `IMAGES` (if bound), and asks
 `@cf/meta/llama-3.2-11b-vision-instruct` to read its plate (one try per check, up to `PLATE_TRIES`).
 The Worker accepts Meta's licence for that model by itself on first use. Plates are:
 - shown only on the admin page (current spots and history), never on the public page;

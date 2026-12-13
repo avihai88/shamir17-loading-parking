@@ -103,7 +103,7 @@ async function call(path) {
 
 $("go").onclick = async () => {
   const d = await call("/debug"); if (!d) return;
-  last = d;
+  last = d; hiresImg = null;
   img = new Image(); img.onload = () => { draw(); crops(); }; img.src = "data:image/jpeg;base64," + d.image;
   showStatus(d.status, d.lastError, d.stored, d.platesOn);
   $("tbl").innerHTML = "<tr><th>#</th><th>סוג</th><th>ביטחון</th><th>חניה</th><th>כפילות</th></tr>" +
@@ -149,19 +149,24 @@ function draw() {
   });
 }
 
+let hiresImg = null;
 function crops() {
   const box = $("crops"); box.innerHTML = "";
   if (!img || !last) return;
+  if (last.hires && !hiresImg) {
+    hiresImg = new Image(); hiresImg.onload = crops; hiresImg.src = "data:image/jpeg;base64," + last.hires; return;
+  }
+  const src = hiresImg && hiresImg.complete && hiresImg.naturalWidth ? hiresImg : img;
   last.vehicles.filter(v => v.spot && !v.dup).forEach(v => {
-    const W = img.naturalWidth, H = img.naturalHeight;
+    const W = src.naturalWidth, H = src.naturalHeight;
     const [x1, y1, x2, y2] = v.box, pad = 0.15;
     const sx = Math.max(0, (x1 - (x2 - x1) * pad) * W), sy = Math.max(0, (y1 - (y2 - y1) * pad) * H);
     const sw = Math.min(W - sx, (x2 - x1) * (1 + 2 * pad) * W), sh = Math.min(H - sy, (y2 - y1) * (1 + 2 * pad) * H);
     const scale = Math.max(1, 420 / sw);
     const c = document.createElement("canvas"); c.width = Math.round(sw * scale); c.height = Math.round(sh * scale);
-    const g = c.getContext("2d"); g.imageSmoothingQuality = "high"; g.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);
+    const g = c.getContext("2d"); g.imageSmoothingQuality = "high"; g.drawImage(src, sx, sy, sw, sh, 0, 0, c.width, c.height);
     const f = document.createElement("figure"); f.appendChild(c);
-    const cap = document.createElement("figcaption"); cap.textContent = `${v.spot} – הגדלה לבדיקת הלוחית בעין`; f.appendChild(cap);
+    const cap = document.createElement("figcaption"); cap.textContent = `${v.spot} – הגדלה לבדיקת הלוחית בעין (${W}×${H})`; f.appendChild(cap);
     box.appendChild(f);
   });
 }
