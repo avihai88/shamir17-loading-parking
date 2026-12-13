@@ -40,6 +40,7 @@
     <label class="muted"><input id="remember" type="checkbox" style="min-width:0"> לזכור במכשיר הזה</label>
     <button id="go">צלם ובדוק עכשיו</button>
     <button class="ghost" id="run">הרץ בדיקה ושמור מצב</button>
+    <button class="ghost" id="ptest">השווה מודלים לקריאת לוחית</button>
     <span id="msg" class="muted"></span>
   </div>
   <div class="spots" id="spots"></div>
@@ -54,6 +55,7 @@
   <canvas id="canvas" width="16" height="9"></canvas>
   <div class="crops" id="crops"></div>
   <table id="tbl"></table>
+  <table id="ptbl"></table>
 
   <h1 style="margin-top:22px">סימון החניות</h1>
   <p class="muted">לחץ על התמונה כדי לסמן את פינות החניה על הרצפה (4 נקודות מספיקות), תן לה שם ולחץ "הוסף חניה". חזור על זה לחניה השנייה, ואז העתק את השורה למשתנה <b>SPOTS</b> ב-Worker. כדאי לצייר את האזור קצת יותר צר מהחניה עצמה, כדי שרכב שעובר בנתיב ליד לא ייחשב.</p>
@@ -114,6 +116,15 @@ $("go").onclick = async () => {
     d.vehicles.map((v, i) => `<tr><td>${i + 1}</td><td>${v.label}</td><td>${Math.round(v.score * 100)}%</td><td>${esc(v.spot || "")}</td><td>${v.dup ? "כן" : ""}</td></tr>`).join("");
   $("hist").innerHTML = "<tr><th>חניה</th><th>לוחית</th><th>הגיע</th><th>יצא</th><th>דקות</th><th></th></tr>" +
     (d.history || []).map(h => `<tr><td>${esc(h.spot)}</td><td>${h.plate ? `<span class="plate">${esc(h.plate)}</span>` : ""}</td><td>${fmt(h.from)}</td><td>${fmt(h.to)}</td><td>${h.minutes}</td><td>${h.overdue ? '<span class="err">חריגה</span>' : ""}</td></tr>`).join("");
+};
+
+$("ptest").onclick = async () => {
+  $("ptbl").innerHTML = "<tr><td>שולח את אותה תמונה חדה לכמה מודלים… (עד דקה)</td></tr>";
+  const d = await call("/platetest"); if (!d) { $("ptbl").innerHTML = ""; return; }
+  if (!d.results.length) { $("ptbl").innerHTML = `<tr><td>${esc(d.note || "אין רכב חונה")}</td></tr>`; return; }
+  $("ptbl").innerHTML = "<tr><th>חניה</th><th>חיתוך</th><th>מודל</th><th>תשובה</th><th>לוחית</th></tr>" +
+    d.results.map(r => `<tr><td>${esc(r.spot)}</td><td>${esc(r.variant)}</td><td style="direction:ltr">${esc((r.model || "").split("/").pop())}</td>` +
+      `<td style="direction:ltr">${r.error ? `<span class="err">${esc(r.error)}</span>` : esc(r.raw)}</td><td>${r.plate ? `<span class="plate">${esc(r.plate)}</span>` : ""}</td></tr>`).join("");
 };
 
 $("run").onclick = async () => { const d = await call("/check"); if (d) { showStatus(d); $("msg").textContent = "נבדק ונשמר"; } };

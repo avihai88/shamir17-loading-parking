@@ -52,7 +52,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const adminOrigin = env.ADMIN_ORIGIN || "https://avihai88.github.io";
-    const adminPath = url.pathname === "/debug" || url.pathname === "/check";
+    const adminPath = url.pathname === "/debug" || url.pathname === "/check" || url.pathname === "/platetest";
 
     if (request.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }), adminPath ? adminOrigin : "*");
@@ -63,6 +63,9 @@ export default {
         return withCors(json({ ok: false, error: "unauthorized" }, 401), adminOrigin);
       }
       try {
+        if (url.pathname === "/platetest") {
+          return withCors(json(await plateTest(env)), adminOrigin);
+        }
         if (url.pathname === "/check") {
           const state = await runCheck(env, true);
           return withCors(json(publicStatus(state, env)), adminOrigin);
@@ -216,18 +219,72 @@ export function cleanPlate(text) {
   return d.length === 7 ? `${d.slice(0, 2)}-${d.slice(2, 5)}-${d.slice(5)}` : `${d.slice(0, 3)}-${d.slice(3, 5)}-${d.slice(5)}`;
 }
 
+// Admin test: the same sharp crop of each parked car, sent to several vision models.
+// Returns only the models' raw answers, so you can compare them with the real plate.
+const TEST_MODELS = [
+  { id: "@cf/meta/llama-3.2-11b-vision-instruct", kind: "prompt" },
+  { id: "@cf/meta/llama-4-scout-17b-16e-instruct", kind: "messages" },
+  { id: "@cf/google/gemma-4-26b-a4b-it", kind: "messages" },
+  { id: "@cf/google/gemma-3-12b-it", kind: "messages" },
+  { id: "@cf/mistralai/mistral-small-3.1-24b-instruct", kind: "messages" },
+  { id: "@cf/moondream/moondream3.1-9B-A2B", kind: "moondream" },
+];
+const PLATE_Q = "Read the licence plate of this car (Israeli plate: yellow, 7 or 8 digits). Reply with the digits only. If you cannot read every digit with confidence, reply UNKNOWN.";
+
+export async function askModel(env, m, jpg, question = PLATE_Q) {
+  const dataUri = "data:image/jpeg;base64," + toBase64(jpg);
+  let res;
+  if (m.kind === "prompt") res = await env.AI.run(m.id, { prompt: question, image: [...jpg], max_tokens: 30, temperature: 0 });
+  else if (m.kind === "moondream") res = await env.AI.run(m.id, { task: "query", image: dataUri, question, reasoning: false, temperature: 0, max_tokens: 30 });
+  else res = await env.AI.run(m.id, {
+    messages: [{ role: "user", content: [{ type: "text", text: question }, { type: "image_url", image_url: { url: dataUri } }] }],
+    max_tokens: 30, temperature: 0,
+  });
+  const text = res?.answer ?? res?.response ?? res?.result?.response ?? res?.choices?.[0]?.message?.content ?? JSON.stringify(res);
+  return String(typeof text === "string" ? text : JSON.stringify(text)).slice(0, 120);
+}
+
+async function plateTest(env) {
+  const c = cfg(env);
+  const state = await load(env);
+  const parked = c.spots.filter((sp) => state.spots[sp.name]?.occupied && state.spots[sp.name]?.box);
+  if (!parked.length) return { ok: true, results: [], note: "no parked car" };
+  const big = await snapshot(env, true);
+  const results = [];
+  for (const sp of parked) {
+    const box = state.spots[sp.name].box;
+    const variants = [["car", await cropCar(env, big, box)], ["plate area", await cropCar(env, big, box, true)]];
+    for (const [variant, crop] of variants) {
+      if (!crop) { results.push({ spot: sp.name, variant, error: "crop failed" }); continue; }
+      for (const m of TEST_MODELS) {
+        try {
+          const raw = await askModel(env, m, crop);
+          results.push({ spot: sp.name, variant, model: m.id, raw, plate: cleanPlate(raw) });
+        } catch (e) {
+          results.push({ spot: sp.name, variant, model: m.id, error: String(e.message || e).slice(0, 120) });
+        }
+      }
+    }
+  }
+  return { ok: true, results };
+}
+
 // Crop of one car out of the sharp snapshot, via the Images binding (IMAGES). null if unavailable.
-async function cropCar(env, jpg, box) {
+// plateArea=true keeps only the lower 60% of the car (where the plate is) and enlarges it.
+async function cropCar(env, jpg, box, plateArea = false) {
   if (!env.IMAGES) return null;
   const { w, h } = jpegSize(jpg);
   if (!w || !h) return null;
   const pad = 0.1;
+  const top = plateArea ? box[1] + (box[3] - box[1]) * 0.4 : box[1];
   const x1 = Math.max(0, box[0] - (box[2] - box[0]) * pad), x2 = Math.min(1, box[2] + (box[2] - box[0]) * pad);
-  const y1 = Math.max(0, box[1] - (box[3] - box[1]) * pad), y2 = Math.min(1, box[3] + (box[3] - box[1]) * pad);
+  const y1 = Math.max(0, top - (box[3] - box[1]) * pad), y2 = Math.min(1, box[3] + (box[3] - box[1]) * pad);
   const trim = { left: Math.round(x1 * w), top: Math.round(y1 * h), width: Math.round((x2 - x1) * w), height: Math.round((y2 - y1) * h) };
   try {
     const stream = new Blob([jpg]).stream();
-    const out = await env.IMAGES.input(stream).transform({ trim }).output({ format: "image/jpeg", quality: 92 });
+    let img = env.IMAGES.input(stream).transform({ trim });
+    if (plateArea) img = img.transform({ width: Math.min(1200, trim.width * 2), fit: "contain" }); // enlarge the plate area
+    const out = await img.output({ format: "image/jpeg", quality: 92 });
     return new Uint8Array(await out.response().arrayBuffer());
   } catch (e) {
     console.log("crop failed:", String(e.message || e).slice(0, 200));
