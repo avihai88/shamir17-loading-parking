@@ -25,8 +25,6 @@
 //                A vehicle is in a spot when the point 3/4 down its box (centre) is inside the zone.
 //   LIMIT_MIN    default 60
 //   MIN_SCORE    default 0.6
-//   VEHICLE_TYPES default car,truck,bus (add motorcycle to count scooters/motorbikes)
-//   MIN_SIZE     default 0.3 (a vehicle must cover 30% of the spot's bounding box)
 //   CONFIRM      default 3 (checks in a row to call a spot occupied)
 //   RELEASE      default 3 (checks in a row to call it free again)
 //   PLATES       "on" to read licence plates (default off)
@@ -46,8 +44,6 @@ import { connect } from "cloudflare:sockets";
 
 const MODEL = "@cf/facebook/detr-resnet-50";
 const DEFAULT_PLATE_MODELS = "@cf/meta/llama-4-scout-17b-16e-instruct,@cf/meta/llama-3.2-11b-vision-instruct";
-// Vehicle types found by the detector. Which of them can occupy a spot is VEHICLE_TYPES (default
-// car,truck,bus: no motorcycles/scooters, which park around the loading spots but don't occupy them).
 const VEHICLES = new Set(["car", "truck", "bus", "motorcycle"]);
 const KEY = "state";
 const HEARTBEAT_MS = 10 * 60_000;
@@ -108,8 +104,6 @@ function cfg(env) {
     spots: env.SPOTS ? JSON.parse(env.SPOTS) : [],
     limit: num(env.LIMIT_MIN, 60),
     minScore: num(env.MIN_SCORE, 0.6),
-    types: new Set(String(env.VEHICLE_TYPES || "car,truck,bus").split(",").map((x) => x.trim()).filter(Boolean)),
-    minSize: num(env.MIN_SIZE, 0.3),
     confirm: num(env.CONFIRM, 3),
     release: num(env.RELEASE, 3),
     plates: String(env.PLATES || "").toLowerCase() === "on",
@@ -147,7 +141,7 @@ export async function runCheck(env, force) {
   try {
     const jpg = await snapshot(env);
     const d = await detect(env, jpg, c);
-    const best = bestPerSpot(d.vehicles, c.spots, c);
+    const best = bestPerSpot(d.vehicles, c.spots);
     const next = {};
     for (const sp of c.spots) {
       const { s, ended } = step(state.spots[sp.name], best[sp.name]?.box || null, now, c);
@@ -413,7 +407,7 @@ async function debugView(env) {
   const state = await load(env);
   const jpg = await snapshot(env);
   const d = await detect(env, jpg, c);
-  bestPerSpot(d.vehicles, c.spots, c);
+  bestPerSpot(d.vehicles, c.spots);
   let hires = null;
   if (c.plates && d.vehicles.some((v) => v.spot)) {
     try { hires = toBase64(await snapshot(env, true)); } catch (e) { console.log("hires failed:", String(e.message || e)); }
@@ -457,28 +451,13 @@ async function detect(env, jpg, c) {
 
 export function refPoint(b) { return [(b[0] + b[2]) / 2, b[1] + 0.75 * (b[3] - b[1])]; }
 
-function zoneArea(zone) {
-  const xs = zone.map((p) => p[0]), ys = zone.map((p) => p[1]);
-  return (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys));
-}
-
-// Marks v.spot on each counted vehicle (and v.ignored with the reason for one that is in a spot but
-// does not count); returns {spotName: most confident counted vehicle in it}.
-// A vehicle counts when it is strong, not a duplicate, of an allowed type, its reference point is in
-// the spot, and its box covers at least minSize of the spot's bounding box (rules out a scooter or a
-// car further back whose bottom just reaches into the spot).
-export function bestPerSpot(vehicles, spots, c = {}) {
-  const types = c.types || new Set(["car", "truck", "bus"]);
-  const minSize = c.minSize ?? 0.3;
+// Marks v.spot on each counted vehicle; returns {spotName: most confident vehicle in it}.
+export function bestPerSpot(vehicles, spots) {
   const best = {};
   for (const v of vehicles) {
     if (!v.strong || v.dup) continue;
     const sp = spots.find((s) => pointInPoly(refPoint(v.box), s.zone));
     if (!sp) continue;
-    const size = ((v.box[2] - v.box[0]) * (v.box[3] - v.box[1])) / zoneArea(sp.zone);
-    v.size = Math.round(size * 100) / 100;
-    if (!types.has(v.label)) { v.ignored = `type ${v.label}`; continue; }
-    if (size < minSize) { v.ignored = `small ${Math.round(size * 100)}%`; continue; }
     v.spot = sp.name;
     if (!best[sp.name]) best[sp.name] = v;
   }
