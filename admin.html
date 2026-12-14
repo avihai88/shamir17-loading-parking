@@ -115,7 +115,7 @@ $("go").onclick = async () => {
     $("spots").insertAdjacentHTML("beforeend", `<div class="spot muted" style="direction:ltr;text-align:right">קריאה אחרונה (${fmt(r.at)}, ${esc(r.spot)}): ${reads}</div>`);
   }
   $("tbl").innerHTML = "<tr><th>#</th><th>סוג</th><th>ביטחון</th><th>חניה</th><th>כפילות</th></tr>" +
-    d.vehicles.map((v, i) => `<tr><td>${i + 1}</td><td>${v.label}</td><td>${Math.round(v.score * 100)}%</td><td>${esc(v.spot || "")}</td><td>${v.dup ? "כן" : ""}</td></tr>`).join("");
+    d.vehicles.map((v, i) => `<tr><td>${i + 1}</td><td>${v.label}</td><td>${Math.round(v.score * 100)}%</td><td>${esc(v.spot || "")}${v.ignored ? `<span class="muted">לא נחשב: ${esc(v.ignored.replace("type", "סוג").replace("small", "קטן מדי"))}</span>` : ""}</td><td>${v.dup ? "כן" : ""}</td></tr>`).join("");
   $("hist").innerHTML = "<tr><th>חניה</th><th>לוחית</th><th>הגיע</th><th>יצא</th><th>דקות</th><th></th></tr>" +
     (d.history || []).map(h => `<tr><td>${esc(h.spot)}</td><td>${plateEditor(h.spot, h.plate, h.plateSure, h.from)}</td><td>${fmt(h.from)}</td><td>${fmt(h.to)}</td><td>${h.minutes}</td><td>${h.overdue ? '<span class="err">חריגה</span>' : ""}</td></tr>`).join("");
 };

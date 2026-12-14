@@ -28,7 +28,8 @@ Only the per-spot state (occupied, since when) and a history of times are kept, 
 - Trigger: cron `*/2 * * * *`
 - Secrets: `NVR_HOST`, `NVR_PORT`, `NVR_USER`, `NVR_PASS`, `ADMIN_KEY`
 - Plain variables: `NVR_CHANNEL` (1001), `SPOTS` (drawn on the admin page), optional `LIMIT_MIN` (60),
-  `MIN_SCORE` (0.6), `CONFIRM` (3), `RELEASE` (3), `PLATES` (off; `on` to read plates),
+  `MIN_SCORE` (0.6), `CONFIRM` (3), `RELEASE` (3), `VEHICLE_TYPES` (car,truck,bus), `MIN_SIZE` (0.3 =
+  a vehicle must cover 30% of the spot, so a scooter or a car further back does not count), `PLATES` (off; `on` to read plates),
   `PLATE_DAYS` (30), `PLATE_TRIES` (3)
 
 ## Licence plates
